@@ -26,6 +26,7 @@ def client():
         json={"username": "admin", "password": "admin-pass"},
       )
       assert created.status_code == 200, created.text
+      assert set(created.json()) == {"user"}
     login = test_client.post(
       "/api/auth/login",
       json={"usernameOrEmail": "admin", "password": "admin-pass"},
@@ -36,7 +37,7 @@ def client():
 
 def _auth_header(client: TestClient) -> dict:
   login = client.post(
-    "/api/auth/login",
+    "/api/auth/login?json_tokens=true",
     json={"usernameOrEmail": "admin", "password": "admin-pass"},
   )
   token = login.json()["accessToken"]
@@ -49,7 +50,7 @@ def _ensure_member(client: TestClient) -> dict:
     json={"username": "member1", "password": "member-pass"},
   )
   login = client.post(
-    "/api/auth/login",
+    "/api/auth/login?json_tokens=true",
     json={"usernameOrEmail": "member1", "password": "member-pass"},
   )
   assert login.status_code == 200, login.text
@@ -87,11 +88,26 @@ def test_validate_play_index_out_of_range():
   assert err.value.code == "INDEX_OUT_OF_RANGE"
 
 
-def test_login_returns_json_tokens(client: TestClient):
-  login = client.post(
+def test_cookie_sessions_do_not_expose_tokens(client: TestClient):
+  browser = TestClient(app)
+  login = browser.post(
     "/api/auth/login",
     json={"usernameOrEmail": "admin", "password": "admin-pass"},
   )
+  refreshed = browser.post("/api/auth/refresh", json={"refreshToken": "ignored"})
+  for response in (login, refreshed):
+    assert response.status_code == 200
+    assert set(response.json()) == {"user"}
+    assert set(response.cookies.keys()) == {"access_token", "refresh_token"}
+    assert all("HttpOnly" in h for h in response.headers.get_list("set-cookie"))
+
+
+def test_login_returns_json_tokens(client: TestClient):
+  login = client.post(
+    "/api/auth/login?json_tokens=true",
+    json={"usernameOrEmail": "admin", "password": "admin-pass"},
+  )
+  assert not login.cookies
   body = login.json()
   assert body["accessToken"]
   assert body["refreshToken"]
@@ -103,7 +119,7 @@ def test_login_returns_json_tokens(client: TestClient):
 
 def test_refresh_accepts_json_body(client: TestClient):
   login = client.post(
-    "/api/auth/login",
+    "/api/auth/login?json_tokens=true",
     json={"usernameOrEmail": "admin", "password": "admin-pass"},
   )
   refresh_token = login.json()["refreshToken"]
@@ -261,8 +277,10 @@ def test_agent_token_query_param_and_revoke(client: TestClient):
     assert saw_snapshot
     assert saw_admin
 
-  revoked = client.delete(f"/api/auth/agent-tokens/{token_id}", headers=headers)
-  assert revoked.status_code == 200
+    revoked = client.delete(f"/api/auth/agent-tokens/{token_id}", headers=headers)
+    assert revoked.status_code == 200
+    assert ws.receive_json()["code"] == "AUTH_REVOKED"
+    assert ws.receive()["code"] == 4401
   with client.websocket_connect(f"/ws/rooms/agent-room?token={raw}") as ws:
     err = ws.receive_json()
     assert err["code"] == "AUTH_REVOKED"
@@ -340,3 +358,46 @@ def test_member_account_is_not_guest(client: TestClient):
         break
     assert saw_snapshot
     assert found
+
+
+def test_room_write_failure_can_be_retried(client: TestClient, monkeypatch, caplog):
+  from app.main import store
+
+  def fail_write(*args):
+    raise OSError("simulated disk failure")
+
+  _create_room(client, "write-room")
+  with client.websocket_connect("/ws/rooms/write-room", headers=_auth_header(client)) as ws:
+    revision = _recv_until(ws, "SNAPSHOT")["state"]["revision"]
+    command = {
+      "type": "COMMAND", "clientId": "test", "requestId": "save",
+      "command": "ADD_SONGS", "payload": {"songs": [{"id": "s1", "title": "Song"}]},
+    }
+    with monkeypatch.context() as patch:
+      patch.setattr(store, "upsert_room", fail_write)
+      ws.send_json(command)
+      error = ws.receive_json()
+      assert error["code"] == "PERSISTENCE_ERROR"
+      assert error["requestId"] == "save"
+      assert "simulated disk failure" in caplog.text
+    ws.send_json(command)
+    assert ws.receive_json()["state"]["revision"] == revision + 1
+    assert ws.receive_json()["type"] == "ACK"
+
+
+def test_external_revocation_blocks_next_command(client: TestClient):
+  from app.main import store
+
+  _create_room(client, "external-revoke")
+  headers = _auth_header(client)
+  user_id = client.get("/api/auth/me", headers=headers).json()["user"]["id"]
+  agent = client.post("/api/auth/agent-tokens", json={"name": "external"}, headers=headers).json()
+  bearer = {"Authorization": f"Bearer {agent['token']}"}
+  with client.websocket_connect("/ws/rooms/external-revoke", headers=bearer) as ws:
+    _recv_until(ws, "SNAPSHOT")
+    assert store.revoke_agent_token(user_id, agent["id"], int(time.time()))
+    ws.send_json({"type": "COMMAND", "clientId": "test", "requestId": "x", "command": "PAUSE"})
+    error = ws.receive_json()
+    assert error["code"] == "AUTH_REVOKED"
+    assert error["requestId"] == "x"
+    assert ws.receive()["code"] == 4401

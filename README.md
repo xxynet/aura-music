@@ -57,7 +57,7 @@ docker run -d --name aura-music -p 5237:5237 \
   `AURA_CORS_ORIGINS` at your origins only when hosting the SPA separately.
 - Logins last 30 days by default: a short-lived access token (`AURA_ACCESS_TOKEN_MINUTES`,
   30) is renewed silently from a long-lived refresh token (`AURA_REFRESH_TOKEN_DAYS`, 30).
-  Non-browser agents can use the JSON tokens from login/refresh, `?token=` on the room
+  Non-browser agents can use the JSON tokens from `/api/auth/login?json_tokens=true` and body-based refresh, `?token=` on the room
   websocket, or a revocable agent token from `/api/auth/agent-tokens`. See `backend/README.md`.
 
 ## Screenshot

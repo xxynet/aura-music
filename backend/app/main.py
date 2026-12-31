@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import mimetypes
 import hashlib
 import os
@@ -127,6 +129,7 @@ ensure_dir(MEDIA_DIR)
 store = SQLiteStore(DB_PATH)
 store.relativize_media_paths()
 config = AppConfig(os.path.join(DATA_DIR, "config.json"))
+logger = logging.getLogger(__name__)
 manager = ConnectionManager()
 
 
@@ -222,12 +225,13 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str)
   )
 
 
-def _login_user(response: Response, user: UserOut) -> Dict[str, Any]:
+def _login_user(response: Response, user: UserOut, *, json_tokens: bool = False) -> Dict[str, Any]:
   access_token = _create_access_token(user.id)
   refresh_token = _issue_refresh_token(user.id)
-  _set_auth_cookies(response, access_token, refresh_token)
-  # Cookies keep the browser flow unchanged. Extra JSON fields let non-browser
-  # agents store tokens without scraping Set-Cookie.
+  if not json_tokens:
+    _set_auth_cookies(response, access_token, refresh_token)
+    return {"user": user.model_dump()}
+  response.headers["Cache-Control"] = "no-store"
   return {
     "user": user.model_dump(),
     "accessToken": access_token,
@@ -244,7 +248,7 @@ def _extract_bearer(header_value: str) -> Optional[str]:
   return None
 
 
-def _user_from_agent_token(token: str) -> Tuple[Optional[UserOut], Optional[str]]:
+def _user_from_agent_token(token: str, ws: Optional[WebSocket] = None) -> Tuple[Optional[UserOut], Optional[str]]:
   record = store.get_agent_token_by_hash(_hash_token(token))
   if not record:
     return None, "AUTH_INVALID"
@@ -253,16 +257,19 @@ def _user_from_agent_token(token: str) -> Tuple[Optional[UserOut], Optional[str]
   user_record = store.get_user_by_id(int(record["user_id"]))
   if not user_record:
     return None, "AUTH_INVALID"
+  if ws is not None:
+    ws.state.agent_token_id = record["id"]
+    ws.state.agent_token_hash = record["token_hash"]
   store.touch_agent_token(int(record["id"]), int(time.time()))
   return _user_from_record(user_record), None
 
 
-def _resolve_presented_token(token: Optional[str]) -> Tuple[Optional[UserOut], Optional[str]]:
+def _resolve_presented_token(token: Optional[str], ws: Optional[WebSocket] = None) -> Tuple[Optional[UserOut], Optional[str]]:
   """Resolve a presented credential. Missing token is not an error."""
   if not token:
     return None, None
   if token.startswith(AGENT_TOKEN_PREFIX):
-    return _user_from_agent_token(token)
+    return _user_from_agent_token(token, ws)
   user_id, error = _decode_access_token(token)
   if error:
     return None, error
@@ -314,7 +321,7 @@ async def get_current_user_from_ws(ws: WebSocket) -> Tuple[Optional[UserOut], Op
     token = ws.cookies.get("access_token")
   if not token:
     return None, None, False
-  user, error = _resolve_presented_token(token)
+  user, error = _resolve_presented_token(token, ws)
   return user, error, True
 
 
@@ -570,7 +577,7 @@ def register(body: RegisterRequest, response: Response) -> Dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-def login(body: LoginRequest, response: Response) -> Dict[str, Any]:
+def login(body: LoginRequest, response: Response, json_tokens: bool = False) -> Dict[str, Any]:
   identifier = body.usernameOrEmail.strip()
   record = store.get_user_by_username_or_email(identifier)
   if not record:
@@ -578,12 +585,13 @@ def login(body: LoginRequest, response: Response) -> Dict[str, Any]:
   if not _verify_password(body.password, record["password_hash"]):
     raise HTTPException(status_code=400, detail="Invalid credentials")
   store.purge_expired_tokens(int(time.time()))
-  return _login_user(response, _user_from_record(record))
+  return _login_user(response, _user_from_record(record), json_tokens=json_tokens)
 
 
 @app.post("/api/auth/refresh")
 async def refresh(request: Request, response: Response) -> Dict[str, Any]:
   token = request.cookies.get("refresh_token") or ""
+  json_tokens = not token
   if not token:
     try:
       body = await request.json()
@@ -605,7 +613,7 @@ async def refresh(request: Request, response: Response) -> Dict[str, Any]:
   # Rotation: the presented token is consumed and a fresh pair is issued, so
   # a stolen token stops working on the next refresh.
   store.delete_refresh_token(hashed)
-  return _login_user(response, _user_from_record(user_record))
+  return _login_user(response, _user_from_record(user_record), json_tokens=json_tokens)
 
 
 @app.post("/api/auth/logout")
@@ -660,6 +668,15 @@ async def revoke_agent_token(
 ) -> Dict[str, Any]:
   if not store.revoke_agent_token(user.id, token_id, int(time.time())):
     raise HTTPException(status_code=404, detail="Agent token not found")
+  sockets = manager.agent_connections(token_id)
+  for socket in sockets:
+    socket.state.revoked = True
+  for socket in sockets:
+    try:
+      await _ws_error(socket, "AUTH_REVOKED")
+      await socket.close(code=AUTH_FAILED_CLOSE_CODE)
+    except (RuntimeError, WebSocketDisconnect, OSError):
+      logger.exception("Failed to close revoked agent connection %s", token_id)
   return {"ok": True}
 
 
@@ -966,6 +983,16 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
       command_error: Optional[CommandError] = None
       lock = manager.room_lock(room_id)
       async with lock:
+        # Recheck queued commands and revocations made by another worker.
+        token_hash = getattr(ws.state, "agent_token_hash", None)
+        if token_hash:
+          record = await asyncio.to_thread(store.get_agent_token_by_hash, token_hash)
+          if getattr(ws.state, "revoked", False):
+            break
+          if not record or record["revoked_at"] is not None:
+            await _ws_error(ws, "AUTH_REVOKED", request_id=request_id)
+            await ws.close(code=AUTH_FAILED_CLOSE_CODE)
+            break
         current = _load_room(room_id)
         if current is None:
           # The room was deleted while this client was connected.
@@ -1011,10 +1038,19 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
               payload=payload,
               client_id=client_id,
             )
-            store.upsert_room(room_id, int(next_state.get("revision") or 0), next_state)
+          except CommandError as err:
+            command_error = err
           except Exception:
-            command_error = CommandError("INVALID_PAYLOAD", "Command could not be applied")
-            next_state = None
+            logger.exception("Failed to apply %s in room %s", command_type, room_id)
+            command_error = CommandError("INTERNAL_ERROR", "Command could not be applied")
+          else:
+            try:
+              await asyncio.to_thread(
+                store.upsert_room, room_id, int(next_state.get("revision") or 0), next_state,
+              )
+            except Exception:
+              logger.exception("Failed to persist %s in room %s", command_type, room_id)
+              command_error = CommandError("PERSISTENCE_ERROR", "Room state could not be saved")
 
       if command_error is not None:
         await _ws_error(
