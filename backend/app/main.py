@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import aiofiles
@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Respo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from jwt import InvalidTokenError
+from jwt import ExpiredSignatureError, InvalidTokenError
 from passlib.hash import bcrypt
 from pydantic import BaseModel, EmailStr, Field
 
@@ -26,11 +26,14 @@ from .db import SQLiteStore
 from .state import (
   CONTROL_COMMANDS,
   EDIT_COMMANDS,
+  CommandError,
+  KNOWN_COMMANDS,
   allows,
   apply_command,
   default_permissions,
   default_room_state,
   resolve_role,
+  validate_command,
 )
 from .ws import ConnectionManager
 
@@ -47,6 +50,8 @@ MAX_PROXY_RESPONSE_BYTES = 5 * 1024 * 1024
 # Custom websocket close codes surfaced to the frontend.
 ROOM_MISSING_CLOSE_CODE = 4404
 ROOM_DELETED_CLOSE_CODE = 4405
+AUTH_FAILED_CLOSE_CODE = 4401
+AGENT_TOKEN_PREFIX = "aura_agt_"
 
 
 JWT_SECRET = os.environ.get("AURA_JWT_SECRET", "aura-dev-secret")
@@ -103,7 +108,7 @@ def is_allowed_media(filename: str, media_type: Optional[str]) -> bool:
 
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = os.environ.get("AURA_DATA_DIR") or os.path.join(BASE_DIR, "data")
 MEDIA_DIR = os.path.join(DATA_DIR, "media")
 DB_PATH = os.path.join(DATA_DIR, "data.db")
 
@@ -112,10 +117,11 @@ DB_PATH = os.path.join(DATA_DIR, "data.db")
 LEGACY_DB_PATH = os.path.join(BASE_DIR, "data.sqlite3")
 LEGACY_MEDIA_DIR = os.path.join(BASE_DIR, "media")
 os.makedirs(DATA_DIR, exist_ok=True)
-if not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
-  os.replace(LEGACY_DB_PATH, DB_PATH)
-if not os.path.exists(MEDIA_DIR) and os.path.exists(LEGACY_MEDIA_DIR):
-  os.replace(LEGACY_MEDIA_DIR, MEDIA_DIR)
+if not os.environ.get("AURA_DATA_DIR"):
+  if not os.path.exists(DB_PATH) and os.path.exists(LEGACY_DB_PATH):
+    os.replace(LEGACY_DB_PATH, DB_PATH)
+  if not os.path.exists(MEDIA_DIR) and os.path.exists(LEGACY_MEDIA_DIR):
+    os.replace(LEGACY_MEDIA_DIR, MEDIA_DIR)
 ensure_dir(MEDIA_DIR)
 
 store = SQLiteStore(DB_PATH)
@@ -161,15 +167,23 @@ def _create_access_token(user_id: int) -> str:
 
 
 def _decode_token(token: str) -> Optional[int]:
+  user_id, _error = _decode_access_token(token)
+  return user_id
+
+
+def _decode_access_token(token: str) -> Tuple[Optional[int], Optional[str]]:
+  """Return (user_id, error_code). error_code is AUTH_EXPIRED or AUTH_INVALID."""
   try:
     payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+  except ExpiredSignatureError:
+    return None, "AUTH_EXPIRED"
   except InvalidTokenError:
-    return None
+    return None, "AUTH_INVALID"
   sub = payload.get("sub")
   try:
-    return int(sub)
+    return int(sub), None
   except Exception:
-    return None
+    return None, "AUTH_INVALID"
 
 
 def _hash_token(token: str) -> str:
@@ -188,10 +202,10 @@ def _issue_refresh_token(user_id: int) -> str:
   return token
 
 
-def _set_auth_cookies(response: Response, user_id: int) -> None:
+def _set_auth_cookies(response: Response, access_token: str, refresh_token: str) -> None:
   response.set_cookie(
     "access_token",
-    _create_access_token(user_id),
+    access_token,
     max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     httponly=True,
     samesite="lax",
@@ -200,7 +214,7 @@ def _set_auth_cookies(response: Response, user_id: int) -> None:
   # to every API call; refresh/logout below must delete with the same path.
   response.set_cookie(
     "refresh_token",
-    _issue_refresh_token(user_id),
+    refresh_token,
     max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,
     httponly=True,
     samesite="lax",
@@ -209,8 +223,55 @@ def _set_auth_cookies(response: Response, user_id: int) -> None:
 
 
 def _login_user(response: Response, user: UserOut) -> Dict[str, Any]:
-  _set_auth_cookies(response, user.id)
-  return {"user": user.model_dump()}
+  access_token = _create_access_token(user.id)
+  refresh_token = _issue_refresh_token(user.id)
+  _set_auth_cookies(response, access_token, refresh_token)
+  # Cookies keep the browser flow unchanged. Extra JSON fields let non-browser
+  # agents store tokens without scraping Set-Cookie.
+  return {
+    "user": user.model_dump(),
+    "accessToken": access_token,
+    "refreshToken": refresh_token,
+    "expiresIn": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+  }
+
+
+def _extract_bearer(header_value: str) -> Optional[str]:
+  auth = header_value or ""
+  if auth.lower().startswith("bearer "):
+    token = auth.split(" ", 1)[1].strip()
+    return token or None
+  return None
+
+
+def _user_from_agent_token(token: str) -> Tuple[Optional[UserOut], Optional[str]]:
+  record = store.get_agent_token_by_hash(_hash_token(token))
+  if not record:
+    return None, "AUTH_INVALID"
+  if record.get("revoked_at") is not None:
+    return None, "AUTH_REVOKED"
+  user_record = store.get_user_by_id(int(record["user_id"]))
+  if not user_record:
+    return None, "AUTH_INVALID"
+  store.touch_agent_token(int(record["id"]), int(time.time()))
+  return _user_from_record(user_record), None
+
+
+def _resolve_presented_token(token: Optional[str]) -> Tuple[Optional[UserOut], Optional[str]]:
+  """Resolve a presented credential. Missing token is not an error."""
+  if not token:
+    return None, None
+  if token.startswith(AGENT_TOKEN_PREFIX):
+    return _user_from_agent_token(token)
+  user_id, error = _decode_access_token(token)
+  if error:
+    return None, error
+  if not user_id:
+    return None, "AUTH_INVALID"
+  record = store.get_user_by_id(user_id)
+  if not record:
+    return None, "AUTH_INVALID"
+  return _user_from_record(record), None
 
 
 def _user_from_record(record: Dict[str, Any]) -> UserOut:
@@ -230,39 +291,31 @@ async def get_current_user(request: Request) -> UserOut:
 
 
 async def get_current_user_optional(request: Request) -> Optional[UserOut]:
-  auth = request.headers.get("authorization") or ""
-  token: Optional[str] = None
-  if auth.lower().startswith("bearer "):
-    token = auth.split(" ", 1)[1].strip() or None
+  token = _extract_bearer(request.headers.get("authorization") or "")
   if not token:
     token = request.cookies.get("access_token")
+  user, _error = _resolve_presented_token(token)
+  return user
+
+
+async def get_current_user_from_ws(ws: WebSocket) -> Tuple[Optional[UserOut], Optional[str], bool]:
+  """
+  Resolve the websocket identity.
+
+  Returns (user, error_code, token_presented). When a token is presented and
+  invalid, error_code is set so the caller can refuse the connection instead of
+  silently treating the client as a guest.
+  """
+  token = _extract_bearer(ws.headers.get("authorization") or "")
   if not token:
-    return None
-  user_id = _decode_token(token)
-  if not user_id:
-    return None
-  record = store.get_user_by_id(user_id)
-  if not record:
-    return None
-  return _user_from_record(record)
-
-
-async def get_current_user_from_ws(ws: WebSocket) -> Optional[UserOut]:
-  auth = ws.headers.get("authorization") or ""
-  token: Optional[str] = None
-  if auth.lower().startswith("bearer "):
-    token = auth.split(" ", 1)[1].strip() or None
+    query_token = (ws.query_params.get("token") or "").strip()
+    token = query_token or None
   if not token:
     token = ws.cookies.get("access_token")
   if not token:
-    return None
-  user_id = _decode_token(token)
-  if not user_id:
-    return None
-  record = store.get_user_by_id(user_id)
-  if not record:
-    return None
-  return _user_from_record(record)
+    return None, None, False
+  user, error = _resolve_presented_token(token)
+  return user, error, True
 
 
 async def get_current_admin(user: UserOut = Depends(get_current_user)) -> UserOut:
@@ -529,8 +582,15 @@ def login(body: LoginRequest, response: Response) -> Dict[str, Any]:
 
 
 @app.post("/api/auth/refresh")
-def refresh(request: Request, response: Response) -> Dict[str, Any]:
+async def refresh(request: Request, response: Response) -> Dict[str, Any]:
   token = request.cookies.get("refresh_token") or ""
+  if not token:
+    try:
+      body = await request.json()
+    except Exception:
+      body = None
+    if isinstance(body, dict):
+      token = str(body.get("refreshToken") or "").strip()
   hashed = _hash_token(token) if token else ""
   record = store.get_refresh_token(hashed) if hashed else None
   if record and record["expires_at"] < int(time.time()):
@@ -561,6 +621,46 @@ def logout(request: Request, response: Response) -> Dict[str, Any]:
 @app.get("/api/auth/me")
 async def me(user: UserOut = Depends(get_current_user)) -> Dict[str, Any]:
   return {"user": user.model_dump()}
+
+
+class AgentTokenCreateRequest(BaseModel):
+  name: str = Field(min_length=1, max_length=64)
+
+
+@app.post("/api/auth/agent-tokens")
+async def create_agent_token(
+  body: AgentTokenCreateRequest,
+  user: UserOut = Depends(get_current_user),
+) -> Dict[str, Any]:
+  raw = AGENT_TOKEN_PREFIX + secrets.token_urlsafe(32)
+  created_at = int(time.time())
+  record = store.create_agent_token(
+    user.id,
+    body.name.strip(),
+    _hash_token(raw),
+    created_at,
+  )
+  return {
+    "id": record["id"],
+    "name": record["name"],
+    "token": raw,
+    "createdAt": created_at,
+  }
+
+
+@app.get("/api/auth/agent-tokens")
+async def list_agent_tokens(user: UserOut = Depends(get_current_user)) -> Dict[str, Any]:
+  return {"tokens": store.list_agent_tokens(user.id)}
+
+
+@app.delete("/api/auth/agent-tokens/{token_id}")
+async def revoke_agent_token(
+  token_id: int,
+  user: UserOut = Depends(get_current_user),
+) -> Dict[str, Any]:
+  if not store.revoke_agent_token(user.id, token_id, int(time.time())):
+    raise HTTPException(status_code=404, detail="Agent token not found")
+  return {"ok": True}
 
 
 @app.get("/api/auth/status")
@@ -742,6 +842,29 @@ async def admin_delete_room(
   return {"ok": True}
 
 
+def _request_id_of(msg: Dict[str, Any]) -> Optional[str]:
+  raw = msg.get("requestId")
+  if raw is None:
+    return None
+  text = str(raw).strip()
+  return text or None
+
+
+async def _ws_error(
+  ws: WebSocket,
+  code: str,
+  *,
+  request_id: Optional[str] = None,
+  message: Optional[str] = None,
+) -> None:
+  body: Dict[str, Any] = {"type": "ERROR", "code": code}
+  if request_id:
+    body["requestId"] = request_id
+  if message:
+    body["message"] = message
+  await ws.send_json(body)
+
+
 @app.websocket("/ws/rooms/{room_id}")
 async def ws_room(room_id: str, ws: WebSocket) -> None:
   room_id = validate_room_id(room_id)
@@ -754,7 +877,18 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
   except Exception:
     manager.disconnect(room_id, ws)
     return
-  user = await get_current_user_from_ws(ws)
+  user, auth_error, token_presented = await get_current_user_from_ws(ws)
+  if token_presented and (auth_error or user is None):
+    # A presented credential must succeed. Falling back to guest would hide
+    # expiry from long-running agents.
+    await _ws_error(
+      ws,
+      auth_error or "AUTH_INVALID",
+      message="Authentication failed",
+    )
+    await ws.close(code=AUTH_FAILED_CLOSE_CODE)
+    manager.disconnect(room_id, ws)
+    return
   viewer_display_name: str
   viewer_user_id: Optional[int]
   is_guest = user is None
@@ -799,20 +933,37 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
     await ws.send_json({"type": "SNAPSHOT", "state": state})
 
     while True:
-      msg = await ws.receive_json()
+      try:
+        msg = await ws.receive_json()
+      except WebSocketDisconnect:
+        raise
+      except Exception:
+        await _ws_error(ws, "INVALID_MESSAGE", message="Message must be JSON")
+        continue
       if not isinstance(msg, dict):
         continue
       if msg.get("type") != "COMMAND":
         continue
 
+      request_id = _request_id_of(msg)
       client_id = str(msg.get("clientId") or "")
       command_type = str(msg.get("command") or "")
-      payload = msg.get("payload") or {}
+      payload = msg.get("payload")
+      if payload is None:
+        payload = {}
       if not client_id or not command_type:
+        if request_id:
+          await _ws_error(
+            ws,
+            "INVALID_PAYLOAD",
+            request_id=request_id,
+            message="clientId and command are required",
+          )
         continue
 
       allowed = True
       next_state = None
+      command_error: Optional[CommandError] = None
       lock = manager.room_lock(room_id)
       async with lock:
         current = _load_room(room_id)
@@ -822,7 +973,6 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
           await ws.close(code=ROOM_DELETED_CLOSE_CODE)
           break
         role = resolve_role(current, viewer_user_id)
-        payload = payload if isinstance(payload, dict) else {}
         if command_type == "SET_PERMISSIONS":
           allowed = role == "creator"
         elif command_type in ("PROGRESS", "AUTO_NEXT"):
@@ -831,6 +981,22 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
           allowed = allows(current, role, "control")
         elif command_type in EDIT_COMMANDS:
           allowed = allows(current, role, "edit")
+        elif command_type not in KNOWN_COMMANDS:
+          # Unknown commands used to be ignored. Keep that for old clients
+          # that did not send requestId; agents get an explicit error.
+          if request_id:
+            command_error = CommandError("UNKNOWN_COMMAND", f"Unknown command: {command_type}")
+            allowed = False
+          else:
+            allowed = True
+        if allowed and command_type in KNOWN_COMMANDS:
+          try:
+            payload = validate_command(current, command_type, payload)
+          except CommandError as err:
+            command_error = err
+            allowed = False
+        elif allowed and not isinstance(payload, dict):
+          payload = {}
         if allowed and command_type == "ADD_SONGS" and not allows(current, role, "control"):
           # May edit but not control: adding must not jump or start playback.
           payload = {
@@ -838,18 +1004,37 @@ async def ws_room(room_id: str, ws: WebSocket) -> None:
             if k not in ("playSongId", "autoplayIfEmpty")
           }
         if allowed:
-          next_state = apply_command(
-            current,
-            command_type=command_type,
-            payload=payload,
-            client_id=client_id,
-          )
-          store.upsert_room(room_id, int(next_state.get("revision") or 0), next_state)
+          try:
+            next_state = apply_command(
+              current,
+              command_type=command_type,
+              payload=payload,
+              client_id=client_id,
+            )
+            store.upsert_room(room_id, int(next_state.get("revision") or 0), next_state)
+          except Exception:
+            command_error = CommandError("INVALID_PAYLOAD", "Command could not be applied")
+            next_state = None
 
+      if command_error is not None:
+        await _ws_error(
+          ws,
+          command_error.code,
+          request_id=request_id,
+          message=command_error.message,
+        )
+        continue
       if next_state is not None:
         await manager.broadcast(room_id, {"type": "STATE", "state": next_state})
-      else:
-        await ws.send_json({"type": "ERROR", "code": "PERMISSION_DENIED"})
+        if request_id:
+          await ws.send_json({
+            "type": "ACK",
+            "requestId": request_id,
+            "ok": True,
+            "revision": int(next_state.get("revision") or 0),
+          })
+      elif not allowed:
+        await _ws_error(ws, "PERMISSION_DENIED", request_id=request_id)
 
   except WebSocketDisconnect:
     pass

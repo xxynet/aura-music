@@ -30,6 +30,18 @@ Media files are stored in `backend/data/media/` and served at `/media/...`. The 
 
 - Users carry a `role` (`admin` or `user`). While the users table is empty, `GET /api/auth/status` reports `initialized: false` and the frontend prompts to create the admin account via `POST /api/auth/init-admin` (rejected once any user exists; the created account gets `role=admin` and is logged in immediately). Regular accounts register through `POST /api/auth/register` afterwards.
 - Media rows record the uploader's user id and store the file path relative to the media directory.
+- Browser login still uses httponly cookies. `POST /api/auth/login`, `register`, `init-admin`, and `refresh` also return `accessToken`, `refreshToken`, and `expiresIn` in JSON so non-browser agents can authenticate without scraping cookies. `POST /api/auth/refresh` accepts either the refresh cookie or a JSON body `{"refreshToken":"..."}`.
+- Agents that need a credential longer than the 30-minute access token can create a revocable token: `POST /api/auth/agent-tokens` `{"name":"kira"}` (login required) returns the raw token once (`aura_agt_...`). List with `GET /api/auth/agent-tokens`; revoke with `DELETE /api/auth/agent-tokens/{id}`. Present the token as `Authorization: Bearer`, the `access_token` cookie, or the websocket query parameter `?token=`.
+- If a websocket connection presents a token that is expired, invalid, or revoked, the server sends `{"type":"ERROR","code":"AUTH_EXPIRED"|"AUTH_INVALID"|"AUTH_REVOKED"}` and closes with code `4401`. It does not silently join as a guest. Connections that send no token still join as guests.
+
+## Room websocket commands
+
+Clients send `{"type":"COMMAND","clientId":"...","command":"...","payload":{...}}`. An optional `requestId` asks the server to reply to the sender only:
+
+- success: `{"type":"ACK","requestId":"...","ok":true,"revision":N}` after the usual `STATE` broadcast
+- failure: `{"type":"ERROR","requestId":"...","code":"...","message":"..."}` — `PERMISSION_DENIED`, `INVALID_PAYLOAD`, `INDEX_OUT_OF_RANGE`, `UNKNOWN_COMMAND`, …
+
+Commands without `requestId` keep the old behavior: success is inferred from `STATE`, permission failures still send `ERROR PERMISSION_DENIED` without a request id, and a missing `clientId` is ignored. Invalid payloads no longer close the socket; the server replies with `INVALID_PAYLOAD` (and `requestId` when the client sent one) and keeps the connection open. Existing frontends ignore `ACK` and unknown `ERROR` codes.
 
 ## Admin settings
 

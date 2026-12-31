@@ -376,6 +376,172 @@ def apply_command(
   return state
 
 
+KNOWN_COMMANDS = CONTROL_COMMANDS | EDIT_COMMANDS | frozenset({
+  "SET_PERMISSIONS",
+  "PROGRESS",
+  "AUTO_NEXT",
+})
+
+
+class CommandError(Exception):
+  """Raised when a room command payload is invalid."""
+
+  def __init__(self, code: str, message: str) -> None:
+    super().__init__(message)
+    self.code = code
+    self.message = message
+
+
+def _require_number(value: Any, field: str, *, integer: bool = False) -> float:
+  if isinstance(value, bool) or value is None:
+    raise CommandError("INVALID_PAYLOAD", f"{field} must be a number")
+  if isinstance(value, str):
+    text = value.strip()
+    if not text:
+      raise CommandError("INVALID_PAYLOAD", f"{field} must be a number")
+    try:
+      value = float(text)
+    except ValueError as err:
+      raise CommandError("INVALID_PAYLOAD", f"{field} must be a number") from err
+  if not isinstance(value, (int, float)):
+    raise CommandError("INVALID_PAYLOAD", f"{field} must be a number")
+  number = float(value)
+  if number != number or number in (float("inf"), float("-inf")):
+    raise CommandError("INVALID_PAYLOAD", f"{field} must be a finite number")
+  if integer:
+    if not float(number).is_integer():
+      raise CommandError("INVALID_PAYLOAD", f"{field} must be an integer")
+    return float(int(number))
+  return number
+
+
+def _optional_number(payload: Dict[str, Any], field: str, *, integer: bool = False) -> Optional[float]:
+  if field not in payload or payload.get(field) is None:
+    return None
+  return _require_number(payload.get(field), field, integer=integer)
+
+
+def validate_command(
+  state: Dict[str, Any],
+  command_type: str,
+  payload: Any,
+) -> Dict[str, Any]:
+  """
+  Validate a command payload before apply_command.
+
+  Returns a sanitized payload. Raises CommandError with a stable code when the
+  command is unknown or the payload cannot be applied safely.
+  """
+  if command_type not in KNOWN_COMMANDS:
+    raise CommandError("UNKNOWN_COMMAND", f"Unknown command: {command_type}")
+  if payload is None:
+    payload = {}
+  if not isinstance(payload, dict):
+    raise CommandError("INVALID_PAYLOAD", "payload must be an object")
+
+  clean = dict(payload)
+
+  if command_type == "SET_PERMISSIONS":
+    perms = normalize_permissions(payload.get("permissions"))
+    if perms is None:
+      raise CommandError("INVALID_PAYLOAD", "permissions must include guest and member control/edit flags")
+    clean["permissions"] = perms
+    return clean
+
+  if command_type == "ADD_SONGS":
+    songs = payload.get("songs")
+    if songs is None:
+      songs = []
+    if not isinstance(songs, list):
+      raise CommandError("INVALID_PAYLOAD", "songs must be an array")
+    sanitized: List[Dict[str, Any]] = []
+    for index, song in enumerate(songs):
+      if not isinstance(song, dict):
+        raise CommandError("INVALID_PAYLOAD", f"songs[{index}] must be an object")
+      song_id = song.get("id")
+      if song_id is None or str(song_id).strip() == "":
+        raise CommandError("INVALID_PAYLOAD", f"songs[{index}].id is required")
+      item = dict(song)
+      item["id"] = str(song_id)
+      sanitized.append(item)
+    clean["songs"] = sanitized
+    if "playSongId" in payload and payload.get("playSongId") is not None:
+      play_song_id = str(payload.get("playSongId")).strip()
+      if not play_song_id:
+        raise CommandError("INVALID_PAYLOAD", "playSongId must be a non-empty string")
+      clean["playSongId"] = play_song_id
+    if "autoplayIfEmpty" in payload and payload.get("autoplayIfEmpty") is not None:
+      if not isinstance(payload.get("autoplayIfEmpty"), bool):
+        raise CommandError("INVALID_PAYLOAD", "autoplayIfEmpty must be a boolean")
+    return clean
+
+  if command_type == "REMOVE_SONGS":
+    ids = payload.get("ids")
+    if ids is None:
+      ids = []
+    if not isinstance(ids, list):
+      raise CommandError("INVALID_PAYLOAD", "ids must be an array")
+    clean_ids: List[str] = []
+    for index, song_id in enumerate(ids):
+      if song_id is None or str(song_id).strip() == "":
+        raise CommandError("INVALID_PAYLOAD", f"ids[{index}] must be a non-empty string")
+      clean_ids.append(str(song_id))
+    clean["ids"] = clean_ids
+    return clean
+
+  if command_type == "PLAY_INDEX":
+    if "index" not in payload or payload.get("index") is None:
+      raise CommandError("INVALID_PAYLOAD", "index is required")
+    index = int(_require_number(payload.get("index"), "index", integer=True))
+    queue = list(state.get("queue") or [])
+    if index < 0 or index >= len(queue):
+      raise CommandError("INDEX_OUT_OF_RANGE", f"index {index} is outside the queue")
+    clean["index"] = index
+    return clean
+
+  if command_type in ("PLAY", "PAUSE", "TOGGLE_PLAY"):
+    current_time = _optional_number(payload, "currentTime")
+    if current_time is not None:
+      if current_time < 0:
+        raise CommandError("INVALID_PAYLOAD", "currentTime must be >= 0")
+      clean["currentTime"] = current_time
+    return clean
+
+  if command_type == "SEEK":
+    if "time" not in payload or payload.get("time") is None:
+      raise CommandError("INVALID_PAYLOAD", "time is required")
+    seek_time = _require_number(payload.get("time"), "time")
+    if seek_time < 0:
+      raise CommandError("INVALID_PAYLOAD", "time must be >= 0")
+    clean["time"] = seek_time
+    return clean
+
+  if command_type == "PROGRESS":
+    progress_time = _optional_number(payload, "time")
+    if progress_time is not None:
+      if progress_time < 0:
+        raise CommandError("INVALID_PAYLOAD", "time must be >= 0")
+      clean["time"] = progress_time
+    duration = _optional_number(payload, "duration")
+    if duration is not None:
+      if duration < 0:
+        raise CommandError("INVALID_PAYLOAD", "duration must be >= 0")
+      clean["duration"] = duration
+    return clean
+
+  if command_type == "SET_PLAYMODE":
+    if "playMode" not in payload or payload.get("playMode") is None:
+      raise CommandError("INVALID_PAYLOAD", "playMode is required")
+    mode = int(_require_number(payload.get("playMode"), "playMode", integer=True))
+    if mode not in (0, 1, 2):
+      raise CommandError("INVALID_PAYLOAD", "playMode must be 0, 1, or 2")
+    clean["playMode"] = mode
+    return clean
+
+  # NEXT, PREV, AUTO_NEXT accept an empty or unused payload.
+  return clean
+
+
 @dataclass
 class RoomSnapshot:
   room_id: str

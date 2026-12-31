@@ -70,7 +70,8 @@ export type ServerMessage =
   | { type: "SNAPSHOT"; state: RoomState }
   | { type: "STATE"; state: RoomState }
   | ViewersMessage
-  | { type: "ERROR"; code: string };
+  | { type: "ERROR"; code: string; requestId?: string; message?: string }
+  | { type: "ACK"; requestId: string; ok: boolean; revision?: number };
 
 export type ConnectionStatus = "disconnected" | "connecting" | "connected";
 
