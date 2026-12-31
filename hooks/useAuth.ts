@@ -25,6 +25,7 @@ type AuthContextValue = {
   register: (username: string, email: string | null, password: string) => Promise<void>;
   initAdmin: (username: string, email: string | null, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  refresh: () => Promise<AuthUser | null>;
   reload: () => Promise<void>;
 };
 
@@ -248,6 +249,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     register,
     initAdmin,
     logout,
+    refresh,
     reload,
   };
 

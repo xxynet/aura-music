@@ -77,6 +77,7 @@ export type ConnectionStatus = "disconnected" | "connecting" | "connected";
 
 // Custom websocket close codes surfaced by the backend.
 export const WS_ROOM_MISSING_CODE = 4404;
+const WS_AUTH_FAILED_CODE = 4401;
 export const WS_ROOM_DELETED_CODE = 4405;
 
 export class RoomMissingError extends Error {
@@ -178,6 +179,8 @@ export function createRoomSyncClient(params: {
   onState: (state: RoomState) => void;
   onStatus?: (status: ConnectionStatus) => void;
   onViewers?: (msg: ViewersMessage) => void;
+  refreshSession?: () => Promise<boolean>;
+  onAuthFailed?: () => void;
   onMissing?: () => void;
   onDeleted?: () => void;
   onDenied?: () => void;
@@ -188,6 +191,7 @@ export function createRoomSyncClient(params: {
   let status: ConnectionStatus = "disconnected";
   let retryTimer: number | null = null;
   let attempt = 0;
+  let refreshAttempted = false;
 
   const setStatus = (s: ConnectionStatus) => {
     status = s;
@@ -240,8 +244,23 @@ export function createRoomSyncClient(params: {
       attempt = 0;
       setStatus("connected");
     };
-    ws.onclose = (event) => {
+    const socket = ws;
+    ws.onclose = async (event) => {
+      if (ws !== socket) return;
       setStatus("disconnected");
+      if (event.code === WS_AUTH_FAILED_CODE) {
+        if (!refreshAttempted && params.refreshSession) {
+          refreshAttempted = true;
+          const renewed = await params.refreshSession().catch(() => false);
+          if (ws !== socket) return;
+          if (renewed) {
+            connect();
+            return;
+          }
+        }
+        params.onAuthFailed?.();
+        return;
+      }
       if (event.code === WS_ROOM_MISSING_CODE) {
         params.onMissing?.();
         return;
@@ -258,6 +277,8 @@ export function createRoomSyncClient(params: {
       try {
         const msg = JSON.parse(event.data) as ServerMessage;
         if (msg?.type === "SNAPSHOT" || msg?.type === "STATE") {
+          // The handshake completes before authentication. Only a snapshot confirms it.
+          if (msg.type === "SNAPSHOT" && ws === socket) refreshAttempted = false;
           params.onState(msg.state);
         } else if (msg?.type === "VIEWERS") {
           params.onViewers?.(msg);

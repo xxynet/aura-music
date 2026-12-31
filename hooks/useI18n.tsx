@@ -146,6 +146,7 @@ interface Dict {
     permMember: string;
     permControl: string;
     permEdit: string;
+    authFailed: string;
     permDenied: string;
   };
   landing: {
@@ -345,6 +346,7 @@ export const dicts: Record<Lang, Dict> = {
       permMember: "Logged-in users",
       permControl: "Control playback",
       permEdit: "Edit playlist",
+      authFailed: "Room authentication failed. Please sign in again.",
       permDenied: "The host has not allowed this action for you",
     },
     landing: {
@@ -541,6 +543,7 @@ export const dicts: Record<Lang, Dict> = {
       permMember: "已登录用户",
       permControl: "控制播放",
       permEdit: "编辑歌单",
+      authFailed: "房间身份验证失败，请重新登录。",
       permDenied: "房主未向你开放此操作",
     },
     landing: {
