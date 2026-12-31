@@ -111,6 +111,27 @@ class SQLiteStore:
         ON refresh_tokens(user_id)
         """
       )
+      # Long-lived, revocable tokens for non-browser agents. Only the SHA-256
+      # of the raw token is stored; the plaintext is shown once at creation.
+      conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS agent_tokens (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER,
+          revoked_at INTEGER
+        )
+        """
+      )
+      conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_tokens_user
+        ON agent_tokens(user_id)
+        """
+      )
 
   def get_room(self, room_id: str) -> Optional[Tuple[int, Dict[str, Any]]]:
     with self._conn() as conn:
@@ -331,5 +352,95 @@ class SQLiteStore:
         (user_id,),
       ).rowcount > 0
       conn.execute("DELETE FROM refresh_tokens WHERE user_id = ?", (user_id,))
+      conn.execute("DELETE FROM agent_tokens WHERE user_id = ?", (user_id,))
       return deleted
+
+  def create_agent_token(
+    self,
+    user_id: int,
+    name: str,
+    token_hash: str,
+    created_at: int,
+  ) -> Dict[str, Any]:
+    with self._conn() as conn:
+      cur = conn.execute(
+        """
+        INSERT INTO agent_tokens(user_id, name, token_hash, created_at)
+        VALUES(?, ?, ?, ?)
+        """,
+        (user_id, name, token_hash, created_at),
+      )
+      token_id = int(cur.lastrowid)
+      return {
+        "id": token_id,
+        "user_id": user_id,
+        "name": name,
+        "created_at": created_at,
+        "last_used_at": None,
+        "revoked_at": None,
+      }
+
+  def get_agent_token_by_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+    with self._conn() as conn:
+      row = conn.execute(
+        """
+        SELECT id, user_id, name, token_hash, created_at, last_used_at, revoked_at
+        FROM agent_tokens
+        WHERE token_hash = ?
+        """,
+        (token_hash,),
+      ).fetchone()
+      if not row:
+        return None
+      return {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]),
+        "name": str(row["name"]),
+        "token_hash": str(row["token_hash"]),
+        "created_at": int(row["created_at"]),
+        "last_used_at": int(row["last_used_at"]) if row["last_used_at"] is not None else None,
+        "revoked_at": int(row["revoked_at"]) if row["revoked_at"] is not None else None,
+      }
+
+  def list_agent_tokens(self, user_id: int) -> list:
+    with self._conn() as conn:
+      rows = conn.execute(
+        """
+        SELECT id, user_id, name, created_at, last_used_at, revoked_at
+        FROM agent_tokens
+        WHERE user_id = ?
+        ORDER BY id
+        """,
+        (user_id,),
+      ).fetchall()
+    return [
+      {
+        "id": int(row["id"]),
+        "userId": int(row["user_id"]),
+        "name": str(row["name"]),
+        "createdAt": int(row["created_at"]),
+        "lastUsedAt": int(row["last_used_at"]) if row["last_used_at"] is not None else None,
+        "revokedAt": int(row["revoked_at"]) if row["revoked_at"] is not None else None,
+      }
+      for row in rows
+    ]
+
+  def revoke_agent_token(self, user_id: int, token_id: int, revoked_at: int) -> bool:
+    with self._conn() as conn:
+      updated = conn.execute(
+        """
+        UPDATE agent_tokens
+        SET revoked_at = ?
+        WHERE id = ? AND user_id = ? AND revoked_at IS NULL
+        """,
+        (revoked_at, token_id, user_id),
+      ).rowcount
+      return updated > 0
+
+  def touch_agent_token(self, token_id: int, last_used_at: int) -> None:
+    with self._conn() as conn:
+      conn.execute(
+        "UPDATE agent_tokens SET last_used_at = ? WHERE id = ?",
+        (last_used_at, token_id),
+      )
 

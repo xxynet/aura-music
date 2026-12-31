@@ -74,21 +74,23 @@ export function useRoom() {
   const [duration, setDuration] = useState(0);
   const [localTime, setLocalTime] = useState(0);
 
-  const { displayName, user } = useAuth();
+  const { displayName, user, refresh } = useAuth();
   const { toast } = useToast();
   const { dict } = useI18n();
 
   // The WS client memo must stay stable, so the deny toast is routed through
   // a ref and rate-limited (a burst of rejected commands shows one toast).
   const lastDenyRef = useRef(0);
+  const authFailedRef = useRef<() => void>(() => {});
   const denyToastRef = useRef<() => void>(() => {});
   useEffect(() => {
+    authFailedRef.current = () => toast.error(dict.room.authFailed);
     denyToastRef.current = () => {
       if (Date.now() - lastDenyRef.current < 2000) return;
       lastDenyRef.current = Date.now();
       toast.error(dict.room.permDenied);
     };
-  }, [toast, dict.room.permDenied]);
+  }, [toast, dict.room.permDenied, dict.room.authFailed]);
 
   const client = useMemo(() => {
     return createRoomSyncClient({
@@ -110,10 +112,12 @@ export function useRoom() {
       onDeleted: () => {
         setDeleted(true);
       },
+      refreshSession: async () => Boolean(await refresh()),
+      onAuthFailed: () => authFailedRef.current(),
       onDenied: () => denyToastRef.current(),
       displayName,
     });
-  }, [roomId, displayName]);
+  }, [roomId, displayName, refresh]);
 
   useEffect(() => {
     if (!roomId) return;

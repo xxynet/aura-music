@@ -21,6 +21,12 @@ class ConnectionManager:
     await ws.accept()
     self._rooms.setdefault(room_id, set()).add(ws)
 
+  def agent_connections(self, token_id: int) -> List[WebSocket]:
+    return [
+      ws for sockets in self._rooms.values() for ws in sockets
+      if getattr(ws.state, "agent_token_id", None) == token_id
+    ]
+
   def disconnect(self, room_id: str, ws: WebSocket) -> None:
     if room_id in self._rooms:
       self._rooms[room_id].discard(ws)
